@@ -2210,7 +2210,7 @@ addEventListener('keydown', e => {
 
 const invite = new URLSearchParams(location.search).get('room');
 if (invite) openForm('join', invite);
-})();
+
 /* ================= ABILITY SYSTEM ================= */
 {
 const DRAFT_EVERY = 45, DRAFT_TIME = 12;
@@ -2779,6 +2779,7 @@ sel.onchange = () => {
 };
 $('panel').appendChild(sel);
 }
+})(); 
 </script>
 </body>
 </html>
