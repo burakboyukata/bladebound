@@ -1907,7 +1907,9 @@ function startRound(m) {
   game.audio.play('full');
 }
 function hostStartRound(round) {
-  const msg = {type:'ROUND_START', map:curMap, round, rounds:ROUNDS, players:lobby.map(l => ({id:l.id, name:l.name}))};
+  // her round rastgele bir harita; bir önceki haritayla aynı gelmez
+  const map = (curMap + 1 + Math.floor(Math.random()*(MAPS.length - 1))) % MAPS.length;
+  const msg = {type:'ROUND_START', map, round, rounds:ROUNDS, players:lobby.map(l => ({id:l.id, name:l.name}))};
   broadcast(msg); startRound(msg);
 }
 
@@ -2417,7 +2419,7 @@ let erupt, run, score, best=0, prevD, prevP;
 function clear(){run=score=prevD=prevP=0;erupt=null}
 try{best=+localStorage.bbBest||0}catch(e){}
 clear();
-const setScene=game.setScene.bind(game);game.setScene=s=>{clear();setScene(s)};
+const setScene=game.setScene.bind(game);game.setScene=s=>{clear();if(s!=='net')setMap(opt.map);setScene(s)};
 const collide=MovementController.prototype.collide;
 MovementController.prototype.collide=function(dt){
   collide.call(this,dt);const p=this.player;
