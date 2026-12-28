@@ -1628,17 +1628,34 @@ R.drawEffects=gm=>{de(gm);const g=R.g,t=game.scene==='net'?(window.NET?NET.clock
   if(d>0&&d<1){box(g,m.x-24,FLOOR-3,48,3,(d*10|0)%2?'#ffd35a':'#ff3a2a');const y=FLOOR-d*330,x=m.x+d*80;pline(g,x+22,y-90,x,y,4,'#ff7a2a');box(g,x-7,y-7,14,14,'#ffd35a');Font.draw(g,'GOKTASI!',320,58,'#ff7a2a',1,.5)}
   else if(d<=0&&d>-.2){for(let i=0;i<14;i++)box(g,m.x+rand(-28,24),FLOOR-rand(4,50),7,7,i%2?'#ffb23a':'#ff4a2a')}}};
 
-// seçim ekranı
+// seçim ekranı (görsel kartlar)
 const el=document.createElement('div');let open=false;
-el.style.cssText='position:absolute;left:12px;right:12px;top:40px;display:none;background:rgba(14,9,18,.96);border:2px solid #7a5638;color:#e8dcc4;font-size:11px;text-align:center;padding:6px;pointer-events:auto;z-index:8';
-const btn=(k,a,n)=>a.map((q,i)=>`<button data-${k}="${i}" style="margin:2px;font-size:11px;padding:3px 6px;${PICK[k]===i?'background:#8a5a28;border-color:#ffd35a':''}">${n(q)}</button>`).join('');
-const draw=()=>{el.innerHTML=`<b id="pkT"></b><div>${btn('s',S,q=>q[0])}</div><div>${btn('w',W,q=>q[0])}</div><div>${W[PICK.w][6]}</div><button data-x="1" id="pkX">TAMAM</button>`};
-el.onclick=e=>{const d=e.target.dataset;if(d.s)PICK.s=+d.s;if(d.w)PICK.w=+d.w;if(d.x)open=false;setPick(game.player,PICK.s,PICK.w);try{localStorage.bbPick=JSON.stringify(PICK)}catch(e){}draw()};
-$('ui').appendChild(el);draw();setPick(game.player,PICK.s,PICK.w);
+el.style.cssText='position:absolute;inset:6px;display:none;flex-direction:column;justify-content:center;gap:6px;background:rgba(14,9,18,.97);border:2px solid #7a5638;color:#e8dcc4;font-size:11px;text-align:center;padding:4px;pointer-events:auto;z-index:8';
+el.innerHTML=`<b id="pkT"></b><div id="pkS"></div><div id="pkW"></div>
+<div style="display:flex;align-items:center;justify-content:center;gap:12px"><canvas id="pkBig" width="76" height="56" style="width:152px;height:112px;background:#160f18;border:2px solid #7a5638"></canvas>
+<div style="width:280px"><b id="pkName" style="font-size:14px;color:#ffd35a"></b><div id="pkInfo" style="margin-top:6px"></div><div id="pkR" style="margin-top:6px;color:#8dff9a"></div></div>
+<button id="pkX" style="width:110px;height:34px;font-size:14px"></button></div>`;
+$('ui').appendChild(el);
+const preview=(cv,s,w,time)=>{const g=cv.getContext('2d'),old=R.g;g.clearRect(0,0,cv.width,cv.height);
+  R.g=g;R.drawCharacter(cv.width/2-8,cv.height-6,1,{time,lean:0,crouch:0,two:false,flow:.3,fx:6,fy:0,bx:-6,by:0,ang:W[w][3]>1.5?-8:-24,hx:9,hy:-20,squash:1,len:24*Math.min(1.35,W[w][3]),skin:s,wpn:w,swing:false},1,1,null);R.g=old};
+const cards=(k,list)=>{const row=$(k==='s'?'pkS':'pkW');row.style.cssText='display:flex;justify-content:center;gap:3px';row.textContent='';
+  list.forEach((q,i)=>{const b=document.createElement('button'),cv=document.createElement('canvas'),on=PICK[k]===i;
+    cv.width=68;cv.height=52;cv.style.cssText='width:68px;height:52px;margin:0 auto';b.dataset[k]=i;
+    b.style.cssText='width:74px;padding:2px 0;font-size:10px;'+(on?'background:#8a5a28;border-color:#ffd35a':'');
+    b.append(cv,q[0]);row.appendChild(b);preview(cv,k==='s'?i:PICK.s,k==='w'?i:PICK.w,0)})};
+const draw=()=>{cards('s',S);cards('w',W);$('pkName').textContent=S[PICK.s][0]+' · '+W[PICK.w][0];$('pkInfo').textContent=W[PICK.w][6]};
+el.onclick=e=>{const b=e.target.closest('button');if(!b)return;b.blur();const d=b.dataset;
+  if(b.id==='pkX'){if(game.scene==='net'&&window.NET)NET.sel=!NET.sel;else open=false;return}
+  if(d.s)PICK.s=+d.s;if(d.w)PICK.w=+d.w;setPick(game.player,PICK.s,PICK.w);try{localStorage.bbPick=JSON.stringify(PICK)}catch(e){}draw()};
+if(!S[PICK.s])PICK.s=0;if(!W[PICK.w])PICK.w=0;draw();setPick(game.player,PICK.s,PICK.w);
 for(const id of ['menu','pauseMenu']){const b=document.createElement('button');b.textContent='KARAKTER & SİLAH';b.onclick=()=>{b.blur();open=true};$(id).appendChild(b)}
 document.head.insertAdjacentHTML('beforeend','<style>#menu{top:128px}#pauseMenu{top:168px}#lobby{top:96px!important}</style>');
-setInterval(()=>{const n=game.scene==='net'&&window.NET&&NET.phase==='count';el.style.display=n||open?'block':'none';if(n)open=false;
- $('pkX').style.display=n?'none':'';$('pkT').textContent=n?'KARAKTER VE SİLAH SEÇ: '+Math.max(0,Math.ceil(10-(performance.now()-NET.t0)/1000)):'KARAKTER VE SİLAH'},100);
+setInterval(()=>{const n=game.scene==='net'&&window.NET&&NET.phase==='count';if(n)open=false;
+  const vis=(n&&!NET.menu)||open;el.style.display=vis?'flex':'none';if(!vis)return;
+  preview($('pkBig'),PICK.s,PICK.w,performance.now()/1000);
+  $('pkT').textContent=n?'KARAKTER VE SİLAH SEÇ: '+Math.max(0,Math.ceil(10-(performance.now()-NET.t0)/1000)):'KARAKTER VE SİLAH';
+  $('pkX').textContent=n?(NET.sel?'VAZGEÇ':'HAZIR'):'TAMAM';
+  $('pkR').textContent=n?'HAZIR OYUNCU: '+(NET.rd||[]).length+' / '+NET.fighters.filter(f=>!f.gone).length:''},100);
 })();
 </script>
 <script>
@@ -1646,7 +1663,7 @@ setInterval(()=>{const n=game.scene==='net'&&window.NET&&NET.phase==='count';el.
 /* ============ BLADEBOUND v0.3 STAGE 2: ONLINE PLAY ============ */
 (() => {
 const PEER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js';
-const MAX_PLAYERS = 6, NET_HP = 300, VERSION = 7;
+const MAX_PLAYERS = 6, NET_HP = 300, VERSION = 8;
 let ROUNDS = 5;
 const SPAWNS = [60, 580, 200, 440, 300, 360];
 const COLORS = ['#ffd35a', '#72e6ff', '#8dff9a', '#ff8cff', '#ff9a4a', '#c9b8ff'];
@@ -1774,7 +1791,7 @@ function accept(conn, s) {
       const bits = v => Number.isInteger(v) && v >= 0 && v < 256;
       if (!f || !Number.isInteger(msg.seq) || msg.seq <= f.ack || !bits(msg.h) || !bits(msg.p)) return;
       f.ack = msg.seq; f.held = msg.h; f.pressed |= msg.p; f.heard = performance.now();
-      if (match.phase === 'count') setPick(f.p, msg.k, msg.w);
+      if (match.phase === 'count') { setPick(f.p, msg.k, msg.w); if (typeof msg.r === 'boolean') f.sel = msg.r; }
     }
   });
   conn.on('close', () => { if (s === session && id >= 0) drop(id); });
@@ -2012,6 +2029,11 @@ function hostStep(dt) {
   const m = match, now = performance.now();
   if (m.phase === 'count') {
     m.timer -= dt;
+    const me = m.fighters.find(f => f.local);
+    if (me) me.sel = !!m.sel;
+    const here = m.fighters.filter(f => !f.gone);
+    m.rd = here.filter(f => f.sel).map(f => f.id);
+    if (m.rd.length === here.length) m.timer = 0;           // herkes hazır: hemen başla
     if (m.timer <= 0) { m.phase = 'fight'; game.notify('FIGHT!', '#ff9a4a'); }
     for (const f of m.fighters) f.pressed = 0;
     return;
@@ -2085,7 +2107,7 @@ function applyRemote(f, s, x, y) {
 }
 function receive(msg) {
   const m = match;
-  m.phase = msg.phase; m.clock = msg.clock;
+  m.phase = msg.phase; m.clock = msg.clock; m.rd = msg.rd;
   const offset = msg.time - performance.now()/1000;
   m.offset = m.offset === null ? offset : m.offset + (offset - m.offset)*.05;
   m.snaps.push(msg); if (m.snaps.length > 20) m.snaps.shift();
@@ -2137,6 +2159,7 @@ function netStep(dt) {
   game.camera.update(dt, me ? me.p.x : W/2);
   game.banner.t = Math.max(0, game.banner.t - dt);
   let cmd = game.input.command();
+  m.menu = netPaused;
   if (netPaused) cmd = decode(0, 0);
   const bits = encode(cmd);
   if (me && !me.alive && cmd.attackPressed) m.watch++;      // spectator: cycle targets
@@ -2150,7 +2173,7 @@ function netStep(dt) {
       if (me.freeze > 0) me.freeze -= dt; else me.p.update(dt, cmd);
     }
     if (++m.steps % 2 === 0) {
-      send(hostConn, {type:'INPUT_UPDATE', seq:++m.seq, h:bits.h, p:m.out, k:PICK.s, w:PICK.w});
+      send(hostConn, {type:'INPUT_UPDATE', seq:++m.seq, h:bits.h, p:m.out, k:PICK.s, w:PICK.w, r:!!m.sel});
       m.out = 0;
       m.history[m.seq % 240] = {seq:m.seq, x:me.p.x, y:me.p.y};
     }
@@ -2170,7 +2193,7 @@ function tick(now) {
     if (match.sendTime >= 1/30) {
       match.sendTime %= 1/30;
       broadcast({type:'GAME_STATE', time:performance.now()/1000, phase:match.phase, clock:match.clock, b:BALL.o,
-                 f:match.fighters.map(pack), ev:match.events});
+                 f:match.fighters.map(pack), rd:match.rd, ev:match.events});
       match.events = [];
     }
   } else interpolate();
@@ -2380,7 +2403,7 @@ box_.innerHTML=`<b style="font-size:18px">SETTINGS</b>
 <button id="sClose">BACK</button>`;
 $('ui').appendChild(box_);
 const openCfg=()=>{A.unlock();$('sVol').value=opt.vol;$('sMus').value=opt.music;$('sShake').checked=opt.shake;$('sMap').value=curMap;$('sMap').disabled=game.scene==='net';box_.style.display='flex'};
-for(const id of ['menu','pauseMenu']){const b=document.createElement('button');b.textContent='SETTINGS';b.onclick=()=>{b.blur();openCfg()};$(id).appendChild(b)}
+for(const id of ['menu','pauseMenu','netPause']){const b=document.createElement('button');b.textContent='SETTINGS';b.onclick=()=>{b.blur();openCfg()};$(id).appendChild(b)}
 $('sClose').onclick=()=>box_.style.display='none';
 $('sVol').oninput=e=>{opt.vol=+e.target.value;apply()};
 $('sMus').oninput=e=>{opt.music=+e.target.value;apply()};
