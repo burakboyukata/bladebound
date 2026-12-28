@@ -67,8 +67,7 @@ const HALF = 9, STAND_H = 42, SLIDE_H = 20;
 /* Solid geometry besides floor and walls. Only "ledge" solids can be grabbed. */
 const SOLIDS = [
   { x:64,  y:190,        w:104, h:12, ledge:true },
-  { x:500, y:186,        w:76,  h:12, ledge:true },
-  { x:88,  y:FLOOR - 40, w:40,  h:12, ledge:false }   // low beam: slide under or jump over
+  { x:500, y:186,        w:76,  h:12, ledge:true }
 ];
 const CFG = {
   maxSpeed:260, groundAccel:1800, groundDecel:2200, airAccel:1000, airDrag:350,
@@ -1903,7 +1902,7 @@ function startRound(m) {
   game.ghosts.forEach(q => q.life = 0);
   game.acc = 0; game.last = performance.now(); game.flash = 0;
   show('match'); canvas.focus();
-  game.notify('ROUND ' + m.round, '#f3cd74');
+  game.notify('ROUND ' + m.round + ' - ' + MAPS[curMap].n, '#f3cd74');
   game.audio.play('full');
 }
 function hostStartRound(round) {
