@@ -1540,5 +1540,677 @@ click('btnChar',   () => game.resetCharacter());
 click('btnTarget', () => game.resetTarget());
 requestAnimationFrame(t => { game.last = t; game.frame(t); });
 </script>
+<script>
+"use strict";
+/* ============ BLADEBOUND v0.3 STAGE 2: ONLINE PLAY ============ */
+(() => {
+const PEER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js';
+const MAX_PLAYERS = 6, NET_HP = 300, WINS = 3, VERSION = 2;
+const SPAWNS = [60, 580, 200, 440, 300, 360];
+const COLORS = ['#ffd35a', '#72e6ff', '#8dff9a', '#ff8cff', '#ff9a4a', '#c9b8ff'];
+
+let session = 0, peer = null, isHost = false, myId = 0, nextId = 1;
+let hostConn = null, roomId = '', lobby = [], match = null;
+let view = null, formMode = 'create', netPaused = false, lastHeard = 0, ping = 0;
+const clients = new Map();               // player id -> {conn, seen, count}
+
+/* ---------- DOM ---------- */
+const style = document.createElement('style');
+style.textContent = `
+  #netForm,#lobby{left:160px;width:320px;top:128px;gap:5px}
+  #netPause{top:150px}
+  .screen input{pointer-events:auto;user-select:text;-webkit-user-select:text;background:#160f18;color:#f0d9a8;
+    border:2px solid #7a5638;font:bold 13px monospace;padding:4px;text-align:center}
+  #lobby button,#netForm button{height:26px;font-size:12px}
+  #lobbyList{background:rgba(14,9,18,.9);border:2px solid #7a5638;color:#e8dcc4;font-size:11px;padding:3px 8px;line-height:14px}
+  .msg{color:#ffb38a;font-size:11px;text-align:center;min-height:13px;text-shadow:1px 1px #000}
+  .row{display:flex;gap:6px}.row>*{flex:1}`;
+document.head.appendChild(style);
+$('ui').insertAdjacentHTML('beforeend', `
+  <div id="netForm" class="screen">
+    <input id="nick" maxlength="10" placeholder="NICKNAME" autocomplete="off">
+    <input id="roomInput" placeholder="PASTE ROOM ID OR INVITE LINK" autocomplete="off">
+    <button id="btnGo">CONTINUE</button><button id="btnCancel">BACK</button>
+    <div class="msg" id="formMsg"></div>
+  </div>
+  <div id="lobby" class="screen">
+    <input id="roomShow" readonly>
+    <button id="btnCopy">COPY INVITE LINK</button>
+    <div id="lobbyList"></div>
+    <div class="row"><button id="btnReady">READY</button><button id="btnStart">START MATCH</button><button id="btnLeave">LEAVE</button></div>
+    <div class="msg" id="lobbyMsg"></div>
+  </div>
+  <div id="netPause" class="screen">
+    <button id="btnStay">RESUME</button><button id="btnQuit">LEAVE MATCH</button>
+  </div>`);
+$('menu').insertAdjacentHTML('beforeend', '<div class="msg" id="menuMsg"></div>');
+const [btnCreate, btnJoin] = $('menu').querySelectorAll('button');
+for (const [b, label] of [[btnCreate, 'CREATE ROOM'], [btnJoin, 'JOIN ROOM']]) { b.disabled = false; b.textContent = label; }
+
+const baseSync = syncUI;
+syncUI = function () {
+  baseSync();
+  if (view) { $('menu').classList.remove('show'); $('pauseMenu').classList.remove('show'); }
+  $('netForm').classList.toggle('show', view === 'form');
+  $('lobby').classList.toggle('show', view === 'lobby');
+  $('netPause').classList.toggle('show', view === 'match' && netPaused);
+};
+function show(v) { view = v; netPaused = false; syncUI(); }
+const say = (id, text) => { $(id).textContent = text; };
+
+/* ---------- MESSAGING ---------- */
+function send(conn, msg) { if (conn && conn.open) { try { conn.send(msg); } catch (e) {} } }
+function broadcast(msg) { for (const c of clients.values()) send(c.conn, msg); }
+const cleanName = s => String(s || '').toUpperCase().replace(/[^A-Z0-9 \-]/g, '').trim().slice(0, 10) || 'FIGHTER';
+
+function loadPeer() {
+  if (window.Peer) return Promise.resolve();
+  return new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = PEER_URL; s.onload = ok;
+    s.onerror = () => { s.remove(); fail(); };
+    document.head.appendChild(s);
+  });
+}
+function leave(reason) {
+  session++;
+  const old = peer;
+  peer = null; hostConn = null; clients.clear(); lobby = []; match = null; roomId = '';
+  if (old) setTimeout(() => old.destroy(), 50);
+  game.particles.clear(); goTo('menu'); show(null);
+  say('menuMsg', reason || '');
+}
+
+/* ---------- HOST ---------- */
+async function createRoom(name) {
+  const s = ++session;
+  say('formMsg', 'Connecting...');
+  try { await loadPeer(); } catch (e) { if (s === session) say('formMsg', 'Could not load PeerJS. Check your connection.'); return; }
+  if (s !== session) return;
+  isHost = true; myId = 0; nextId = 1;
+  peer = new Peer();
+  const timer = setTimeout(() => { if (s === session && !roomId) leave('Connection timed out'); }, 12000);
+  peer.on('open', id => {
+    clearTimeout(timer);
+    if (s !== session) return;
+    roomId = id; lobby = [{id:0, name, ready:true, wins:0}];
+    show('lobby'); say('lobbyMsg', ''); refreshLobby();
+  });
+  peer.on('connection', conn => { if (s === session) accept(conn, s); });
+  peer.on('disconnected', () => { if (s === session && peer && !peer.destroyed) peer.reconnect(); });
+  peer.on('error', e => {
+    if (s !== session) return;
+    if (!roomId) leave('Connection failed (' + e.type + ')');
+  });
+}
+function accept(conn, s) {
+  let id = -1;
+  conn.on('data', msg => {
+    if (s !== session || !msg || typeof msg !== 'object') return;
+    if (id < 0) {
+      if (msg.type !== 'PLAYER_JOIN') return;
+      const reason = msg.v !== VERSION ? 'Game versions differ' : match ? 'Match already started'
+                   : lobby.length >= MAX_PLAYERS ? 'Room is full' : '';
+      if (reason) { send(conn, {type:'REJECT', reason}); setTimeout(() => conn.close(), 500); return; }
+      id = nextId++;
+      clients.set(id, {conn, seen:performance.now(), count:0});
+      lobby.push({id, name:cleanName(msg.name), ready:false, wins:0});
+      send(conn, {type:'WELCOME', id});
+      refreshLobby(); return;
+    }
+    const c = clients.get(id);
+    if (!c) return;
+    c.seen = performance.now();
+    if (++c.count > 200) { drop(id); return; }          // flood protection, reset every second
+    if (msg.type === 'PING') send(conn, {type:'PONG', t:msg.t});
+    else if (msg.type === 'PLAYER_READY' && !match) {
+      const l = lobby.find(q => q.id === id);
+      if (l) { l.ready = msg.ready === true; refreshLobby(); }
+    } else if (msg.type === 'INPUT_UPDATE' && match) {
+      const f = match.fighters.find(q => q.id === id);
+      const bits = v => Number.isInteger(v) && v >= 0 && v < 128;
+      if (!f || !Number.isInteger(msg.seq) || msg.seq <= f.ack || !bits(msg.h) || !bits(msg.p)) return;
+      f.ack = msg.seq; f.held = msg.h; f.pressed |= msg.p; f.heard = performance.now();
+    }
+  });
+  conn.on('close', () => { if (s === session && id >= 0) drop(id); });
+}
+function drop(id) {
+  const c = clients.get(id);
+  if (!c) return;
+  clients.delete(id); c.conn.close();
+  lobby = lobby.filter(q => q.id !== id);
+  broadcast({type:'PLAYER_LEFT', id});
+  if (match) {
+    const f = match.fighters.find(q => q.id === id);
+    if (f) { f.alive = false; f.gone = true; }
+    if (lobby.length < 2) { backToLobby(); return; }
+  }
+  refreshLobby();
+}
+function refreshLobby() {
+  if (isHost) broadcast({type:'LOBBY', players:lobby});
+  const list = $('lobbyList');
+  list.textContent = '';
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    const l = lobby[i], row = document.createElement('div');
+    row.textContent = !l ? '- EMPTY -' :
+      `${l.name}${l.id === 0 ? ' [HOST]' : ''}${l.id === myId ? ' (YOU)' : ''}  ${l.ready ? 'READY' : 'NOT READY'}`;
+    if (l) row.style.color = COLORS[l.id % 6];
+    list.appendChild(row);
+  }
+  $('roomShow').value = roomId;
+  $('btnStart').style.display = isHost ? '' : 'none';
+  $('btnReady').style.display = isHost ? 'none' : '';
+  $('btnStart').disabled = lobby.length < 2 || !lobby.every(l => l.ready);
+  const me = lobby.find(q => q.id === myId);
+  $('btnReady').textContent = me && me.ready ? 'NOT READY' : 'READY';
+  if (!match) say('lobbyMsg', isHost ? (lobby.length < 2 ? 'Waiting for players...' : 'Start when everyone is ready')
+                                     : 'Connected. Waiting for the host to start.');
+}
+function backToLobby() {
+  match = null; game.scene = 'menu'; game.input.capture = false; game.input.clear(); game.particles.clear();
+  lobby.forEach(l => { l.wins = 0; l.ready = l.id === 0; });
+  if (isHost) broadcast({type:'TO_LOBBY'});
+  show('lobby'); refreshLobby();
+}
+
+/* ---------- CLIENT ---------- */
+async function joinRoom(name, target) {
+  const s = ++session;
+  say('formMsg', 'Connecting...');
+  try { await loadPeer(); } catch (e) { if (s === session) say('formMsg', 'Could not load PeerJS. Check your connection.'); return; }
+  if (s !== session) return;
+  isHost = false; myId = -1;
+  peer = new Peer();
+  let joined = false;
+  setTimeout(() => { if (s === session && !joined) leave('Connection timed out'); }, 12000);
+  peer.on('error', e => {
+    if (s !== session) return;
+    if (e.type === 'peer-unavailable') leave('Room not found');
+    else if (!joined) leave('Connection failed (' + e.type + ')');
+  });
+  peer.on('open', () => {
+    if (s !== session) return;
+    hostConn = peer.connect(target, {reliable:true, serialization:'json'});
+    hostConn.on('open', () => { lastHeard = performance.now(); send(hostConn, {type:'PLAYER_JOIN', name, v:VERSION}); });
+    hostConn.on('close', () => { if (s === session) leave('Host disconnected'); });
+    hostConn.on('error', () => { if (s === session) leave('Connection failed'); });
+    hostConn.on('data', m => {
+      if (s !== session || !m || typeof m !== 'object') return;
+      lastHeard = performance.now();
+      switch (m.type) {
+        case 'WELCOME': joined = true; myId = m.id; roomId = target; show('lobby'); break;
+        case 'REJECT': leave(String(m.reason)); break;
+        case 'LOBBY': lobby = m.players; refreshLobby(); break;
+        case 'PONG': ping = Math.round(performance.now() - m.t); break;
+        case 'ROUND_START': startRound(m); break;
+        case 'GAME_STATE': if (match) receive(m); break;
+        case 'ROUND_END': if (match) match.result = m; break;
+        case 'TO_LOBBY': backToLobby(); break;
+      }
+    });
+  });
+}
+
+/* ---------- FIGHTERS ---------- */
+function makeFighter(info, index) {
+  const local = info.id === myId;
+  const ctx = {
+    particles:game.particles, audio:game.audio, camera:game.camera,
+    notify:(t, c) => { if (local) game.notify(t, c); },
+    addGhost:p => game.addGhost(p)
+  };
+  const p = new Player(ctx);
+  const f = {id:info.id, name:info.name, p, local, alive:true, gone:false, held:0, pressed:0, ack:0,
+             heard:performance.now(), freeze:0, juggle:0, taken:0, takenTimer:0, hitSet:new Set(),
+             damage:0, parries:0};
+  const start = p.combat.start.bind(p.combat);
+  p.combat.start = (id, power) => { f.hitSet.clear(); start(id, power); };
+  p.x = SPAWNS[index]; p.hp = NET_HP; p.facing = p.x < W/2 ? 1 : -1;
+  return f;
+}
+function startRound(m) {
+  const fighters = m.players.map(makeFighter);
+  match = {fighters, round:m.round, phase:'count', timer:2, clock:0, result:null, events:[], snaps:[],
+           sendTime:0, seq:0, steps:0, out:0, history:[], offset:null, watch:0};
+  game.scene = 'net'; game.input.capture = true; game.input.clear(); game.particles.clear();
+  game.ghosts.forEach(q => q.life = 0);
+  game.acc = 0; game.last = performance.now(); game.flash = 0;
+  show('match'); canvas.focus();
+  game.notify('ROUND ' + m.round, '#f3cd74');
+  game.audio.play('full');
+}
+function hostStartRound(round) {
+  const msg = {type:'ROUND_START', round, players:lobby.map(l => ({id:l.id, name:l.name}))};
+  broadcast(msg); startRound(msg);
+}
+
+/* ---------- INPUT ---------- */
+function encode(c) {
+  return {
+    h:(c.left?1:0) | (c.right?2:0) | (c.jumpHeld?4:0) | (c.attackHeld?8:0) | (c.blockHeld?16:0),
+    p:(c.leftPressed?1:0) | (c.rightPressed?2:0) | (c.jumpPressed?4:0) | (c.dashPressed?8:0) |
+      (c.slidePressed?16:0) | (c.attackPressed?32:0) | (c.blockPressed?64:0)
+  };
+}
+function decode(h, p) {
+  return {left:!!(h&1), right:!!(h&2), jumpHeld:!!(h&4), attackHeld:!!(h&8), blockHeld:!!(h&16),
+    leftPressed:!!(p&1), rightPressed:!!(p&2), jumpPressed:!!(p&4), dashPressed:!!(p&8),
+    slidePressed:!!(p&16), attackPressed:!!(p&32), blockPressed:!!(p&64)};
+}
+
+/* ---------- EFFECTS (same on host and clients) ---------- */
+function effect(e) {
+  const [kind, x, y, dir, a, b, value] = e, fx = game.particles;
+  const find = id => match.fighters.find(f => f.id === id);
+  if (kind === 'hit') {
+    const d = ATTACKS[value.def]; if (!d) return;
+    const big = d.tier >= 2;
+    fx.sparks(x, y, big ? 26 : 10, dir, d.color);
+    fx.number(x, y - 30, String(value.amount), big ? '#ffd35a' : '#ffffff', big ? 3 : 2);
+    if (d.tier >= 1) fx.ring(x, y, d.color, 16 + d.tier*8);
+    game.camera.shake(d.shake); game.audio.play(d.finisher ? 'finish' : d.tier ? 'heavy' : 'hit');
+    if (!isHost && b === myId) game.audio.play('hurt');
+  } else if (kind === 'block') {
+    fx.sparks(x, y, 10, dir, '#8fc4ff'); game.audio.play('block');
+  } else if (kind === 'parry') {
+    fx.sparks(x, y, 30, dir, '#fff2a8'); fx.ring(x, y, '#fff0a0', 40, true);
+    game.camera.shake(3); game.audio.play('parry');
+    const f = find(b);
+    if (f && f.local) {
+      game.notify('PERFECT PARRY!', '#fff0a0');
+      if (!isHost) { f.p.combat.counter = CFG.counterWindow; f.p.defense.success = .25; }
+    }
+  } else if (kind === 'ko') {
+    fx.sparks(x, y, 40, dir, '#ff5a6a'); fx.ring(x, y, '#ffffff', 48, true);
+    const f = find(b);
+    if (f) game.notify(f.name + ' FALLS!', '#ff8a5a');
+    game.camera.shake(7); game.audio.play('finish');
+  } else if (kind === 'bounce') {
+    fx.sparks(x, y, 24, dir, '#d29a62'); fx.ring(x, y, '#ffffff', 34);
+    game.camera.shake(5); game.audio.play('bounce');
+  }
+}
+function emit(...e) { match.events.push(e); effect(e); }
+
+/* ---------- HOST SIMULATION ---------- */
+function hurtFighter(f, amount) {
+  f.p.hp = Math.max(0, f.p.hp - amount);
+  if (f.p.hp <= 0 && f.alive) { f.alive = false; emit('ko', f.p.x, f.p.y - 24, 1, -1, f.id, 0); }
+}
+function interrupt(f) {
+  const p = f.p;
+  p.combat.cancel(); p.combat.combo.reset(); p.combat.counter = 0;
+  p.dropHold(); p.defense.drop(); p.move.dash = 0; p.move.slide = 0; p.move.flip = 0;
+  if (p.move.ledge) p.move.release();
+}
+function findHit(a, targets) {
+  const p = a.p, c = p.combat, found = [];
+  if (!c.attacking) return found;
+  const d = c.def, t0 = Math.max(c.prevT, d.startup), t1 = Math.min(c.t, d.startup + d.active - 1e-4);
+  if (t1 < t0) return found;
+  for (const v of targets) {
+    if (v === a || !v.alive || a.hitSet.has(v.id) || v.p.invuln > 0) continue;
+    const h = v.p.getHurtbox(), side = Math.sign(p.x - v.p.x) || -p.facing;
+    const guard = v.p.defense.active && v.p.facing === side;
+    const left = h.x - (guard && v.p.facing < 0 ? 10 : 0), right = h.x + h.w + (guard && v.p.facing > 0 ? 10 : 0);
+    search: for (let s = 0; s <= 8; s++) {
+      const q = swordPose(d, lerp(t0, t1, s/8), CombatResolver.pose);
+      for (let m = 0; m <= 10; m++) {
+        const lx = lerp(q.hx, q.tx, m/10);
+        if (lx < -4) continue;
+        const x = p.x + p.facing*lx, y = p.y + lerp(q.hy, q.ty, m/10);
+        if (x >= left - 2 && x <= right + 2 && y >= h.y - 2 && y <= h.y + h.h + 2) {
+          a.hitSet.add(v.id);
+          found.push({a, v, d, x, y, power:c.power, dir:p.facing, side, guard}); break search;
+        }
+      }
+    }
+  }
+  return found;
+}
+function resolve(h) {
+  const {a, v, d, x, y, power, dir, side, guard} = h, def = v.p.defense;
+  const amount = CombatResolver.damageFor(d, power);
+  if (guard && (def.parry > 0 || def.success > 0)) {
+    def.success = .25; def.parry = 0; def.cooldown = 0;
+    v.p.combat.counter = CFG.counterWindow; v.parries++;
+    v.p.stamina.value = Math.min(CFG.staminaMax, v.p.stamina.value + 15);
+    interrupt(a); a.p.hurt = .5; a.p.vx = -dir*170;
+    a.freeze = v.freeze = .12;
+    emit('parry', x, y, -dir, a.id, v.id, 0);
+  } else if (guard) {
+    v.p.stamina.spend(CFG.blockHitCost + amount*.3);
+    v.p.vx = dir*150; a.freeze = v.freeze = .04;
+    if (v.p.stamina.exhausted) { def.drop(); v.p.hurt = .6; }
+    emit('block', x, y, -side, a.id, v.id, 0);
+  } else {
+    const kb = Knockback.compute(d, power, dir, v.juggle);
+    interrupt(v);
+    v.p.hurt = [.22, .34, .5][d.tier]; Knockback.apply(v.p, kb);
+    if (kb.y < 0) { v.p.move.onGround = false; v.juggle++; }
+    v.taken++; v.takenTimer = 1.2;
+    if (d.tier >= 2 || v.taken >= 5) { v.p.invuln = v.p.hurt + .35; v.taken = 0; }   // combo protection
+    a.freeze = v.freeze = d.stop; v.bounced = false;
+    a.damage += Math.min(v.p.hp, amount);
+    emit('hit', x, y, dir, a.id, v.id, {def:Object.keys(ATTACKS).find(k => ATTACKS[k] === d), amount});
+    hurtFighter(v, amount);
+  }
+}
+function hostStep(dt) {
+  const m = match, now = performance.now();
+  if (m.phase === 'count') {
+    m.timer -= dt;
+    if (m.timer <= 0) { m.phase = 'fight'; game.notify('FIGHT!', '#ff9a4a'); }
+    for (const f of m.fighters) f.pressed = 0;
+    return;
+  }
+  const active = m.fighters.filter(f => f.alive);
+  for (const f of active) {
+    if (!f.local && now - f.heard > 500) f.held = 0;
+    if (f.freeze > 0) { f.freeze -= dt; continue; }       // presses stay queued
+    const pre = f.p.vx;
+    f.p.update(dt, decode(f.held, f.pressed)); f.pressed = 0;
+    if (f.p.move.onGround) f.juggle = 0;
+    if ((f.takenTimer -= dt) <= 0) f.taken = 0;
+    const atWall = f.p.x <= WALL_L + HALF + 1 || f.p.x >= WALL_R - HALF - 1;
+    if (f.p.hurt > 0 && !f.bounced && atWall && Math.abs(pre) > 170 && f.p.vx === 0) {
+      const dir = pre > 0 ? -1 : 1;
+      f.bounced = true; f.p.vx = dir*Math.abs(pre)*.55; f.p.vy = -240;
+      emit('bounce', f.p.x, f.p.y - 24, dir, -1, f.id, 0);
+      if (m.phase === 'fight') hurtFighter(f, 5);
+    }
+  }
+  if (m.phase === 'fight') {
+    m.clock += dt;
+    const hits = [];
+    for (const a of active) if (a.alive && a.freeze <= 0) hits.push(...findHit(a, active));
+    hits.forEach(resolve);
+    const alive = m.fighters.filter(f => f.alive);
+    if (alive.length <= 1) endRound(alive[0]);
+  } else {
+    m.timer -= dt;
+    if (m.timer <= 0) {
+      if (m.matchOver) backToLobby(); else hostStartRound(m.round + 1);
+    }
+  }
+}
+function endRound(winner) {
+  const m = match, l = winner && lobby.find(q => q.id === winner.id);
+  if (l) l.wins++;
+  m.phase = 'over'; m.matchOver = !!l && l.wins >= WINS; m.timer = m.matchOver ? 7 : 4;
+  m.result = {type:'ROUND_END', matchOver:m.matchOver, winner:winner ? winner.name : '',
+    rows:m.fighters.map(f => {
+      const q = lobby.find(x => x.id === f.id);
+      return {name:f.name, damage:f.damage, parries:f.parries, wins:q ? q.wins : 0};
+    })};
+  broadcast(m.result);
+}
+
+/* ---------- SNAPSHOTS ---------- */
+function pack(f) {
+  const p = f.p, c = p.combat, d = p.defense, m = p.move;
+  return {id:f.id, al:f.alive, ack:f.ack, age:(performance.now() - f.heard)/1000, fz:f.freeze,
+    x:p.x, y:p.y, vx:p.vx, vy:p.vy, f:p.facing, hp:p.hp, st:p.stamina.value, ex:p.stamina.exhausted,
+    hu:p.hurt, iv:p.invuln, ch:p.charging, ct:p.chargeTime,
+    at:c.attacking, df:Object.keys(ATTACKS).find(k => ATTACKS[k] === c.def), t:c.t, pw:c.power,
+    da:d.active, dp:d.parry, ds:d.success, g:m.onGround, ds2:m.dash, sl:m.slide,
+    lg:m.ledge ? m.ledge.climb : -1, ws:m.wallSliding, fl:m.flip, ld:m.landing, run:m.run};
+}
+function applyRemote(f, s, x, y) {
+  const p = f.p, c = p.combat, d = p.defense, m = p.move, def = ATTACKS[s.df] || ATTACKS.g1;
+  const wasActive = c.attacking && c.def === def && c.t >= def.startup;
+  p.x = x; p.y = y; p.vx = s.vx; p.vy = s.vy; p.facing = s.f; p.hurt = s.hu; p.invuln = s.iv;
+  p.charging = s.ch; p.chargeTime = s.ct;
+  c.attacking = s.at; c.def = def; c.t = s.t; c.power = s.pw;
+  d.active = s.da; d.parry = s.dp; d.success = s.ds;
+  m.onGround = s.g; m.dash = s.ds2; m.slide = s.sl; m.ledge = s.lg < 0 ? null : {climb:s.lg};
+  m.wallSliding = s.ws; m.flip = s.fl; m.landing = s.ld; m.run = s.run;
+  if (s.at && !wasActive && s.t >= def.startup && s.t < def.startup + def.active) game.audio.play(def.sound);
+}
+function receive(msg) {
+  const m = match;
+  m.phase = msg.phase; m.clock = msg.clock;
+  const offset = msg.time - performance.now()/1000;
+  m.offset = m.offset === null ? offset : m.offset + (offset - m.offset)*.05;
+  m.snaps.push(msg); if (m.snaps.length > 20) m.snaps.shift();
+  for (const s of msg.f) {
+    const f = m.fighters.find(q => q.id === s.id);
+    if (!f) continue;
+    f.alive = s.al; f.p.hp = s.hp;
+    if (!f.local) continue;
+    const p = f.p;                                         // reconcile own prediction
+    if (Math.abs(p.stamina.value - s.st) > 12 || s.ex !== p.stamina.exhausted) {
+      p.stamina.value = s.st; p.stamina.exhausted = s.ex;
+    }
+    f.freeze = s.fz;
+    if (s.hu > 0) {
+      interrupt(f);
+      p.x = s.x; p.y = s.y; p.vx = s.vx; p.vy = s.vy; p.hurt = s.hu; p.invuln = s.iv; p.move.onGround = s.g;
+      m.history.length = 0; continue;
+    }
+    const then = m.history[(s.ack + Math.round(s.age*60)) % 240];
+    if (!then || then.seq < s.ack) continue;
+    const ex = s.x - then.x, ey = s.y - then.y, far = Math.hypot(ex, ey);
+    if (far < 4) continue;
+    const k = far > 70 ? 1 : .12;
+    p.x += ex*k; p.y += ey*k;
+    for (const h of m.history) if (h) { h.x += ex*k; h.y += ey*k; }
+  }
+  if (Array.isArray(msg.ev)) msg.ev.forEach(effect);
+}
+function interpolate() {
+  const m = match;
+  if (!m.snaps.length) return;
+  const at = performance.now()/1000 + m.offset - .1;
+  let a = m.snaps[0], b = a;
+  for (const s of m.snaps) { if (s.time <= at) a = s; b = s; if (s.time > at) break; }
+  const k = b.time > a.time ? clamp((at - a.time)/(b.time - a.time), 0, 1) : 1;
+  for (const f of m.fighters) {
+    if (f.local) continue;
+    const s0 = a.f.find(q => q.id === f.id), s1 = b.f.find(q => q.id === f.id);
+    if (s0 && s1) applyRemote(f, k < 1 ? s0 : s1, lerp(s0.x, s1.x, k), lerp(s0.y, s1.y, k));
+  }
+}
+
+/* ---------- MATCH LOOP ---------- */
+function netStep(dt) {
+  const m = match, me = m.fighters.find(f => f.local);
+  game.time += dt;
+  game.camera.update(dt, me ? me.p.x : W/2);
+  game.banner.t = Math.max(0, game.banner.t - dt);
+  let cmd = game.input.command();
+  if (netPaused) cmd = decode(0, 0);
+  const bits = encode(cmd);
+  if (me && !me.alive && cmd.attackPressed) m.watch++;      // spectator: cycle targets
+  if (isHost) {
+    if (me) { me.held = bits.h; me.pressed |= bits.p; me.heard = performance.now(); }
+    hostStep(dt);
+  } else if (me) {
+    m.out |= bits.p;
+    if (me.alive && m.phase !== 'count') {
+      if (me.freeze > 0) me.freeze -= dt; else me.p.update(dt, cmd);
+    }
+    if (++m.steps % 2 === 0) {
+      send(hostConn, {type:'INPUT_UPDATE', seq:++m.seq, h:bits.h, p:m.out});
+      m.out = 0;
+      m.history[m.seq % 240] = {seq:m.seq, x:me.p.x, y:me.p.y};
+    }
+  }
+  game.input.endStep();
+  game.particles.update(dt);
+  for (const q of game.ghosts) if (q.life > 0) q.life -= dt;
+}
+function tick(now) {
+  const dt = clamp((now - game.last)/1000, 0, .25);
+  game.last = now;
+  game.acc += dt;
+  while (match && game.acc >= STEP) { netStep(STEP); game.acc -= STEP; }
+  if (!match) return 0;
+  if (isHost) {
+    match.sendTime += dt;
+    if (match.sendTime >= 1/30) {
+      match.sendTime %= 1/30;
+      broadcast({type:'GAME_STATE', time:performance.now()/1000, phase:match.phase, clock:match.clock,
+                 f:match.fighters.map(pack), ev:match.events});
+      match.events = [];
+    }
+  } else interpolate();
+  return dt;
+}
+
+/* ---------- DRAWING ---------- */
+function drawMatch(dt) {
+  const R = game.renderer, g = R.g, cam = game.camera, m = match;
+  g.drawImage(R.far, -40 + Math.round(-cam.focus*.012), -10);
+  g.drawImage(R.mid, -40 + Math.round(-cam.focus*.035), -10);
+  g.save(); g.translate(cam.x, cam.y);
+  g.drawImage(R.hall, -40, -10);
+  for (const x of [161, 383, 560]) {
+    g.drawImage(R.glow, x - 48, 56);
+    box(g, x - 5, 95, 11, 14, '#e8893f'); box(g, x - 2, 97, 5, 10, '#ffd37a');
+  }
+  g.drawImage(R.floor, -40, -10);
+  for (const gh of game.ghosts) {
+    if (gh.life <= 0) continue;
+    g.globalAlpha = gh.life*2.6;
+    R.drawCharacter(gh.x, gh.y, gh.facing, game.ghostPose, 1, 1, gh.color);
+  }
+  g.globalAlpha = 1;
+  const alive = m.fighters.filter(f => f.alive), me = m.fighters.find(f => f.local);
+  const watched = me && !me.alive && alive.length ? alive[m.watch % alive.length] : null;
+  for (const f of alive) {
+    const p = f.p, P = R.buildPose(p, dt), slide = p.move.slide > 0;
+    if (!f.local && p.move.dash > 0 && Math.random() < dt*35) game.addGhost(p);
+    g.globalAlpha = p.invuln > 0 && Math.floor(game.time*18) % 2 ? .5 : 1;
+    const rot = p.state === 'AIR' && p.move.flip > 0 ? Math.floor((1 - p.move.flip/.32)*4)*Math.PI/2*p.facing : 0;
+    R.drawCharacter(p.x, p.y, p.facing, P, slide ? 1.12 : p.anim.sx, slide ? .65 : p.anim.sy,
+                    p.hurt > .24 ? '#ffffff' : null, rot);
+    g.globalAlpha = 1;
+    R.drawTrail(p);
+    const view = {player:p, time:game.time};
+    if (p.charging) R.drawCharge(view, P);
+    if (p.defense.active) R.drawGuard(view);
+    const color = COLORS[f.id % 6];
+    Font.draw(g, f.name, p.x, p.y - 58, color, 1, .5);
+    if (f.local || f === watched) Font.draw(g, f.local ? '!' : '[ ]', p.x, p.y - 80, color, 1, .5);
+  }
+  R.drawEffects(game);
+  g.restore();
+  drawNetHUD(me, alive, watched);
+}
+function drawNetHUD(me, alive, watched) {
+  const g = game.renderer.g, m = match, hud = game.hud;
+  m.fighters.forEach((f, i) => {
+    const x = 6 + i*106;
+    Font.draw(g, f.name, x, 5, f.alive ? COLORS[f.id % 6] : '#6d6675');
+    box(g, x, 15, 92, 7, '#261820');
+    box(g, x, 15, Math.ceil(92*clamp(f.p.hp/NET_HP, 0, 1)), 7, f.local ? '#e0a84a' : '#d9434d');
+    Font.draw(g, f.gone ? 'LEFT' : f.alive ? String(Math.ceil(f.p.hp)) : 'OUT', x, 25, '#e8dcc4');
+  });
+  g.fillStyle = 'rgba(12,8,16,.85)'; g.fillRect(0, 312, W, 48);
+  const t = Math.floor(m.clock);
+  Font.draw(g, `ROUND ${m.round}  FIRST TO ${WINS}  ALIVE ${alive.length}  TIME ${Math.floor(t/60)}:${String(t%60).padStart(2,'0')}  ${isHost ? 'HOST' : 'PING ' + ping}`,
+            W/2, 315, '#f3cd74', 1, .5);
+  if (me) {
+    hud.bar(g, 12, 328, 100, me.p.stamina.value/100, '#62c46a', 'ST');
+    const c = me.p.combat, lit = c.attacking ? c.def.pip : c.combo.window > 0 ? c.combo.next : 0;
+    for (let i = 0; i < 3; i++) box(g, 140 + i*16, 329, 12, 5, i < lit ? '#ffc95a' : '#3a2b3c');
+  }
+  Font.draw(g, 'A/D MOVE  W/SPACE JUMP  SHIFT DASH  C SLIDE', W - 8, 327, '#e8dcc4', 1, 1);
+  Font.draw(g, 'LEFT: ATTACK/HOLD CHARGE  RIGHT: BLOCK/PARRY  ESC: MENU', W - 8, 340, '#e8dcc4', 1, 1);
+  if (watched) Font.draw(g, 'SPECTATING ' + watched.name + ' - CLICK TO SWITCH', W/2, 300, '#c9b8ff', 1, .5);
+  if (me && me.alive && me.p.combat.counter > 0) Font.draw(g, 'CLICK: COUNTER', W/2, 58, '#ffd35a', 2, .5);
+  if (game.banner.t > 0) Font.draw(g, game.banner.text, W/2, 90, game.banner.color, 3, .5);
+  const r = m.result;
+  if (m.phase === 'over' && r) {
+    g.fillStyle = 'rgba(8,5,12,.75)'; g.fillRect(100, 100, 440, 150);
+    Font.draw(g, r.winner ? r.winner + (r.matchOver ? ' WINS THE MATCH' : ' WINS THE ROUND') : 'DRAW',
+              W/2, 112, '#f3cd74', 2, .5);
+    r.rows.forEach((row, i) => Font.draw(g, `${row.name}  DAMAGE ${row.damage}  PARRIES ${row.parries}  WINS ${row.wins}`,
+              W/2, 140 + i*16, '#ffffff', 1, .5));
+  }
+}
+const baseFrame = game.frame.bind(game);
+game.frame = function (now) {
+  if (!match) return baseFrame(now);
+  const dt = tick(performance.now());
+  if (match) drawMatch(dt);
+  requestAnimationFrame(t => game.frame(t));
+};
+const baseClear = game.input.onClear;
+game.input.onClear = () => {
+  baseClear();
+  if (!match) return;
+  const me = match.fighters.find(f => f.local);
+  if (me) { me.p.dropHold(); me.held = 0; match.out = 0; }
+  if (!isHost) send(hostConn, {type:'INPUT_UPDATE', seq:++match.seq, h:0, p:0});
+};
+/* Keeps the host simulating while its tab is hidden (animation frames stop there). */
+try {
+  const worker = new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),33)'], {type:'text/javascript'})));
+  worker.onmessage = () => { if (document.hidden && match && isHost) tick(performance.now()); };
+} catch (e) {}
+
+/* ---------- HEARTBEAT ---------- */
+setInterval(() => {
+  const now = performance.now();
+  if (isHost && peer) {
+    for (const [id, c] of clients) { c.count = 0; if (now - c.seen > 10000) drop(id); }
+    if (!match) broadcast({type:'PONG', t:now});
+  } else if (hostConn && hostConn.open) {
+    send(hostConn, {type:'PING', t:now});
+    if (now - lastHeard > 8000) leave('Host disconnected');
+  }
+}, 1000);
+addEventListener('beforeunload', () => { if (peer) peer.destroy(); });
+
+/* ---------- BUTTONS ---------- */
+function openForm(mode, room) {
+  formMode = mode; game.audio.unlock(); game.audio.play('ui');
+  $('roomInput').style.display = mode === 'join' ? '' : 'none';
+  $('roomInput').value = room || '';
+  $('btnGo').textContent = mode === 'join' ? 'JOIN ROOM' : 'CREATE ROOM';
+  $('btnGo').disabled = false;
+  say('formMsg', ''); say('menuMsg', ''); show('form'); 
+}
+btnCreate.addEventListener('click', () => openForm('create'));
+btnJoin.addEventListener('click', () => openForm('join'));
+click('btnGo', () => {
+  const name = cleanName($('nick').value);
+  let target = $('roomInput').value.trim();
+  if (target.includes('room=')) target = target.split('room=')[1].split(/[&#]/)[0];
+  if (formMode === 'join' && !/^[A-Za-z0-9_-]{4,64}$/.test(target)) { say('formMsg', 'Enter a valid room ID or link'); return; }
+  $('btnGo').disabled = true;
+  if (formMode === 'join') joinRoom(name, target); else createRoom(name);
+});
+click('btnCancel', () => leave(''));
+click('btnLeave', () => leave(''));
+click('btnQuit', () => leave(''));
+click('btnStay', () => { netPaused = false; syncUI(); });
+click('btnCopy', () => {
+  const link = location.href.split(/[?#]/)[0] + '?room=' + roomId;
+  const manual = () => { $('roomShow').value = link; $('roomShow').select(); say('lobbyMsg', 'Press Ctrl+C to copy'); };
+  if (navigator.clipboard) navigator.clipboard.writeText(link).then(() => say('lobbyMsg', 'Invite link copied'), manual);
+  else manual();
+});
+click('btnReady', () => {
+  const me = lobby.find(q => q.id === myId);
+  if (me) send(hostConn, {type:'PLAYER_READY', ready:!me.ready});
+});
+click('btnStart', () => {
+  if (!isHost || lobby.length < 2 || !lobby.every(l => l.ready)) return;
+  lobby.forEach(l => l.wins = 0);
+  hostStartRound(1);
+});
+addEventListener('keydown', e => {
+  if (match && e.code === 'Escape' && !e.repeat) { netPaused = !netPaused; game.input.clear(); syncUI(); }
+});
+
+const invite = new URLSearchParams(location.search).get('room');
+if (invite) openForm('join', invite);
+})();
+</script>
 </body>
 </html>
